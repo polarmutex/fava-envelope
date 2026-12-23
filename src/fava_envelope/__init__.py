@@ -3,6 +3,7 @@
 # from fava.context import g
 from __future__ import annotations
 
+import calendar
 import datetime
 import re
 from collections import defaultdict, namedtuple
@@ -13,6 +14,7 @@ import pandas as pd
 from beancount.core import account_types, amount, convert, data, inventory
 from beancount.parser import options
 from beanquery import query
+from fava.core.query import DecimalColumn, QueryResultTable, StrColumn
 from fava.ext import FavaExtensionBase
 from fava.helpers import FavaAPIError
 
@@ -44,8 +46,82 @@ class BudgetCtx:
     envelopes: pd.DataFrame
 
 
+def _add_months(date: datetime.date, months: int) -> datetime.date:
+    month_index = date.month - 1 + months
+    year = date.year + month_index // 12
+    month = month_index % 12 + 1
+    day = min(date.day, calendar.monthrange(year, month)[1])
+    return datetime.date(year, month, day)
+
+
 class EnvelopeBudget(FavaExtensionBase):
     report_title = "Envelope Budget"
+
+    def _default_currency(self) -> str:
+        operating_currencies = self.ledger.options.get("operating_currency") or []
+        return operating_currencies[0] if operating_currencies else "USD"
+
+    def read_legacy_config(self) -> BudgetConfig | None:
+        """Read the old `custom "envelope"` directive-based configuration."""
+        start_date_str = None
+        months_ahead = 0
+        budget_accounts = []
+        mappings = []
+        income_accounts = []
+        currency = None
+        found = False
+
+        for entry in self.ledger.all_entries:
+            if not isinstance(entry, data.Custom):
+                continue
+            if not entry.type.startswith("envelope") or not entry.values:
+                continue
+            if len(entry.values) < 2:
+                continue
+            key = entry.values[0].value
+            if key == "allocate":
+                found = True
+            elif key == "start date":
+                start_date_str = entry.values[1].value
+                found = True
+            elif key == "months ahead":
+                months_ahead = int(entry.values[1].value)
+                found = True
+            elif key == "budget account":
+                budget_accounts.append(re.compile(entry.values[1].value))
+                found = True
+            elif key == "mapping" and len(entry.values) >= 3:
+                mappings.append(
+                    (re.compile(entry.values[1].value), entry.values[2].value)
+                )
+                found = True
+            elif key == "income account":
+                income_accounts.append(re.compile(entry.values[1].value))
+                found = True
+            elif key == "currency":
+                currency = entry.values[1].value
+                found = True
+
+        if not found:
+            return None
+
+        start_date = datetime.datetime.strptime(
+            start_date_str or "2000-01", "%Y-%m"
+        ).date()
+        end_date = _add_months(datetime.date.today(), months_ahead)
+        if not budget_accounts:
+            budget_accounts = [re.compile("Assets:*")]
+        currency = currency or self._default_currency()
+
+        return BudgetConfig(
+            name=f"Envelope Budget {currency}",
+            start_date=start_date,
+            end_date=end_date,
+            budget_accounts=budget_accounts,
+            mappings=mappings,
+            income_accounts=income_accounts,
+            currency=currency,
+        )
 
     # config is only loaded on fava start and will not be reloaed on file change
     def read_extension_config(self) -> ExtensionConfig:
@@ -53,23 +129,39 @@ class EnvelopeBudget(FavaExtensionBase):
 
         procesed_config: ExtensionConfig = ExtensionConfig(budgets=[])
 
-        for b in cfg.get("budgets", []):
+        budgets = cfg.get("budgets", [])
+        if not budgets:
+            legacy_budget = self.read_legacy_config()
+            if legacy_budget is not None:
+                procesed_config.budgets.append(legacy_budget)
+            return procesed_config
+
+        for b in budgets:
             start_date_str = b.get("start date", "2000-01")  # TODO
             start_date = datetime.datetime.strptime(
                 start_date_str, "%Y-%m"
             ).date()
 
             today = datetime.date.today()
-            end_date = datetime.date(today.year, today.month, today.day)
+            months_ahead = int(b.get("months ahead", 0))
+            end_date = _add_months(today, months_ahead)
 
             processed_budget_accounts = []
             for ba in b.get("budget accounts", ["Assets:*"]):
                 processed_budget_accounts.append(re.compile(ba))
 
             processed_mappings = []
-            for m in b.get("mappings", []):
+            for m in b.get("mappings", b.get("mapping", [])):
                 map_set = (re.compile(m.get("from")), m.get("to"))
                 processed_mappings.append(map_set)
+
+            income_accounts = b.get("inc account", [])
+            if isinstance(income_accounts, str):
+                income_accounts = (
+                    [re.compile(income_accounts)] if income_accounts else []
+                )
+            else:
+                income_accounts = [re.compile(ia) for ia in income_accounts]
 
             processed_budget = BudgetConfig(
                 name=b.get("name", ""),
@@ -77,8 +169,8 @@ class EnvelopeBudget(FavaExtensionBase):
                 end_date=end_date,
                 budget_accounts=processed_budget_accounts,
                 mappings=processed_mappings,
-                income_accounts=b.get("inc account", ""),  # TODO
-                currency=b.get("currency", "USD"),  # TODO
+                income_accounts=income_accounts,
+                currency=b.get("currency", self._default_currency()),
             )
             procesed_config.budgets.append(processed_budget)
 
@@ -90,7 +182,6 @@ class EnvelopeBudget(FavaExtensionBase):
         self.budgets = []
 
         for budget in self.extension_config.budgets:
-            print(f"processiing budget {budget}")
             bc = self.process_budget(budget)
             self.budgets.append(bc)
         # print(self.budgets[0].top)
@@ -108,27 +199,31 @@ class EnvelopeBudget(FavaExtensionBase):
             cur = datetime.date(year, month, 1)
 
         activity = self.calc_budget_accconut_activity(cfg)
-        envelope_df = self.build_envelope_df(months, activity)
+        envelope_df = self.build_envelope_df(months, activity, cfg)
         top_df = self.build_top_df(cfg, months, activity)
 
         # Set available
-        for index, row in envelope_df.iterrows():
+        for index in envelope_df.index:
             for index2, month in enumerate(months):
                 if index2 == 0:
-                    row[month, "available"] = (
-                        row[month, "budgeted"] + row[month, "activity"]
+                    envelope_df.loc[index, (month, "available")] = (
+                        envelope_df.loc[index, (month, "budgeted")]
+                        + envelope_df.loc[index, (month, "activity")]
                     )
                 else:
-                    prev_available = row[months[index2 - 1], "available"]
+                    prev_available = envelope_df.loc[
+                        index, (months[index2 - 1], "available")
+                    ]
                     if prev_available > 0:
-                        row[month, "available"] = (
+                        envelope_df.loc[index, (month, "available")] = (
                             prev_available
-                            + row[month, "budgeted"]
-                            + row[month, "activity"]
+                            + envelope_df.loc[index, (month, "budgeted")]
+                            + envelope_df.loc[index, (month, "activity")]
                         )
                     else:
-                        row[month, "available"] = (
-                            row[month, "budgeted"] + row[month, "activity"]
+                        envelope_df.loc[index, (month, "available")] = (
+                            envelope_df.loc[index, (month, "budgeted")]
+                            + envelope_df.loc[index, (month, "activity")]
                         )
         # Set overspent
         for index, month in enumerate(months):
@@ -195,10 +290,10 @@ class EnvelopeBudget(FavaExtensionBase):
         return {
             "budgets": self.extension_config.budgets,
             "months": self.budgets[id].months,
-            "top": self.generate_income_query_tables(
+            "top": self.generate_income_query_table(
                 self.budgets[id].top, month
             ),
-            "envelopes": self.generate_envelope_query_tables(
+            "envelopes": self.generate_envelope_query_table(
                 self.budgets[id].envelopes, month
             ),
         }
@@ -222,13 +317,9 @@ class EnvelopeBudget(FavaExtensionBase):
             if any(regexp.match(row[0]) for regexp in cfg.budget_accounts):
                 if row[1] is not None:
                     starting_balance += row[1]
-        print(starting_balance)
-
-        df.loc["Avail Income", months[0]] = starting_balance
 
         df = df.fillna(Decimal(0.00))
-
-        print(df)
+        df.loc["Avail Income", :] = Decimal(0.00)
 
         for account in balances.keys():
             if account != "Income":
@@ -238,11 +329,15 @@ class EnvelopeBudget(FavaExtensionBase):
                 total = balances[account].get(month) * -1
                 df.loc["Avail Income", month_str] = Decimal(total)
 
-        print(df)
+        df.loc["Avail Income", months[0]] = (
+            df.loc["Avail Income", months[0]] + starting_balance
+        )
 
         return df
 
-    def build_envelope_df(self, months, balances) -> pd.DataFrame:
+    def build_envelope_df(
+        self, months, balances, cfg: BudgetConfig | None = None
+    ) -> pd.DataFrame:
         column_index = pd.MultiIndex.from_product(
             [months, ["budgeted", "activity", "available"]],
             names=["Month", "col"],
@@ -260,26 +355,66 @@ class EnvelopeBudget(FavaExtensionBase):
                     total
                 )
 
+        # Apply `custom "envelope" "allocate"` budget allocations
+        if cfg is not None:
+            valid_months = set(months)
+            envelope_types = {"envelope", f"envelope{cfg.currency}"}
+            for entry in self.ledger.all_entries:
+                if not isinstance(entry, data.Custom):
+                    continue
+                if entry.type not in envelope_types:
+                    continue
+                if len(entry.values) < 3:
+                    continue
+                if entry.values[0].value != "allocate":
+                    continue
+                account = entry.values[1].value
+                allocated = entry.values[2].value
+                if hasattr(allocated, "number"):
+                    if getattr(allocated, "currency", None) not in (
+                        None,
+                        cfg.currency,
+                    ):
+                        continue
+                    allocated = allocated.number
+                if not isinstance(allocated, Decimal):
+                    allocated = Decimal(str(allocated))
+                month_str = f"{entry.date.year}-{entry.date.month:02d}"
+                if month_str not in valid_months:
+                    continue
+                if account not in df.index:
+                    df.loc[account] = Decimal(0.00)
+                current = df.loc[account, (month_str, "budgeted")]
+                if pd.isna(current):
+                    current = Decimal(0.00)
+                df.loc[account, (month_str, "budgeted")] = (
+                    Decimal(current) + allocated
+                )
+
         df = df.fillna(Decimal(0.00))
 
         # Set available
-        for index, row in df.iterrows():
+        for index in df.index:
             for index2, month in enumerate(months):
                 if index2 == 0:
-                    row[month, "available"] = (
-                        row[month, "budgeted"] + row[month, "activity"]
+                    df.loc[index, (month, "available")] = (
+                        df.loc[index, (month, "budgeted")]
+                        + df.loc[index, (month, "activity")]
                     )
                 else:
-                    prev_available = row[months[index2 - 1], "available"]
+                    prev_available = df.loc[
+                        index, (months[index2 - 1], "available")
+                    ]
                     if prev_available > 0:
-                        row[month, "available"] = (
+                        df.loc[index, (month, "available")] = (
                             prev_available
-                            + row[month, "budgeted"]
-                            + row[month, "activity"]
+                            + df.loc[index, (month, "budgeted")]
+                            + df.loc[index, (month, "activity")]
                         )
                     else:
-                        row[month, "available"] = (
-                            row[month, "budgeted"] + row[month, "activity"]
+                        df.loc[index, (month, "available")] = (
+                            df.loc[index, (month, "budgeted")]
+                            + df.loc[index, (month, "activity")]
                         )
         return df
 
@@ -402,63 +537,50 @@ class EnvelopeBudget(FavaExtensionBase):
             )
         return self.budgets[id].months
 
-    def generate_income_query_tables(self, df, month):
-        income_table_types = []
-        income_table_types.append(("Name", str(str)))
-        income_table_types.append(("Amount", str(Decimal)))
-
-        income_table_rows = []
+    def generate_income_query_table(self, df, month) -> QueryResultTable:
+        rows = []
 
         if month is not None:
-            income_table_rows.append(
-                {
-                    "Name": "Funds for month",
-                    "Amount": df.loc["Avail Income", month],
-                }
-            )
-            income_table_rows.append(
-                {
-                    "Name": "Overspent in prev month",
-                    "Amount": df.loc["Overspent", month],
-                }
-            )
-            income_table_rows.append(
-                {
-                    "Name": "Budgeted for month",
-                    "Amount": df.loc["Budgeted", month],
-                }
-            )
-            income_table_rows.append(
-                {
-                    "Name": "To be budgeted for month",
-                    "Amount": df.loc["To Be Budgeted", month],
-                }
-            )
-            income_table_rows.append(
-                {
-                    "Name": "Budgeted in the future",
-                    "Amount": df.loc["Budgeted Future", month],
-                }
+            rows.extend(
+                [
+                    ("Funds for month", df.loc["Avail Income", month]),
+                    ("Overspent in prev month", df.loc["Overspent", month]),
+                    ("Budgeted for month", df.loc["Budgeted", month]),
+                    (
+                        "To be budgeted for month",
+                        df.loc["To Be Budgeted", month],
+                    ),
+                    (
+                        "Budgeted in the future",
+                        df.loc["Budgeted Future", month],
+                    ),
+                ]
             )
 
-        return income_table_types, income_table_rows
+        return QueryResultTable(
+            [StrColumn("Name"), DecimalColumn("Amount")], rows
+        )
 
-    def generate_envelope_query_tables(self, df, month):
-        envelope_table_types = []
-        envelope_table_types.append(("Account", str(str)))
-        envelope_table_types.append(("Budgeted", str(Decimal)))
-        envelope_table_types.append(("Activity", str(Decimal)))
-        envelope_table_types.append(("Available", str(Decimal)))
-
-        envelope_table_rows = []
+    def generate_envelope_query_table(self, df, month) -> QueryResultTable:
+        rows = []
 
         if month is not None:
             for index, e_row in df.iterrows():
-                row = {}
-                row["Account"] = index
-                row["Budgeted"] = e_row[month, "budgeted"]
-                row["Activity"] = e_row[month, "activity"]
-                row["Available"] = e_row[month, "available"]
-                envelope_table_rows.append(row)
+                rows.append(
+                    (
+                        index,
+                        e_row[month, "budgeted"],
+                        e_row[month, "activity"],
+                        e_row[month, "available"],
+                    )
+                )
 
-        return envelope_table_types, envelope_table_rows
+        return QueryResultTable(
+            [
+                StrColumn("Account"),
+                DecimalColumn("Budgeted"),
+                DecimalColumn("Activity"),
+                DecimalColumn("Available"),
+            ],
+            rows,
+        )
